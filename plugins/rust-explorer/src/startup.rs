@@ -9,9 +9,11 @@ const FORWARDED: &str = "--wr-session-child";
 
 /// Keep ordinary folder windows free of admin rights. A process launched from an elevated shell
 /// may otherwise start chat clients with elevated rights as well.
+/// With UAC off there is no non-elevated session token to borrow: the window then opens in this
+/// process, as it does for Windows' own Explorer.
 /// Return true whenever this process must stop, even if the handoff failed.
 pub(super) fn stop_for_forwarding() -> bool {
-    match forward_file_window_with(admin_membership(), winrust_common::launch::args().skip(1), |args| {
+    match forward_file_window_with(admin_membership(), winrust_common::launch::has_session_user_token(), winrust_common::launch::args().skip(1), |args| {
         env::current_exe().is_ok_and(|exe| winrust_common::launch::executable_args(&exe, args))
     }) {
         Forward::Continue => false,
@@ -43,12 +45,15 @@ fn admin_membership() -> Option<bool> {
 #[derive(Debug, PartialEq, Eq)]
 enum Forward { Continue, Launched, Failed }
 
-fn forward_file_window_with(admin: Option<bool>, args: impl Iterator<Item = String>, launch: impl FnOnce(&[&str]) -> bool) -> Forward {
+fn forward_file_window_with(admin: Option<bool>, session_user_token: bool, args: impl Iterator<Item = String>, launch: impl FnOnce(&[&str]) -> bool) -> Forward {
     match admin {
         Some(false) => return Forward::Continue,
         None => return Forward::Failed,
         Some(true) => {}
     }
+    // UAC off: every administrator token is elevated, so a forwarded child would get admin rights again and stop at the
+    // mark below. Open the folder in this process, as Windows' Explorer does when UAC is off.
+    if !session_user_token { return Forward::Continue; }
     let args: Vec<_> = args.collect();
     // A marked child that still has admin rights must neither keep running nor retry the handoff.
     if args.last().is_some_and(|a| a == FORWARDED) { return Forward::Failed; }
@@ -298,24 +303,24 @@ mod forward_tests {
 
     #[test]
     fn normal_process_continues_without_relaunching() {
-        assert_eq!(forward_file_window_with(Some(false), std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Continue);
+        assert_eq!(forward_file_window_with(Some(false), true, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Continue);
     }
 
     #[test]
     fn restricted_basic_user_child_continues_without_relaunching() {
         // High integrity/TokenElevation=true does not make a deny-only Administrators SID a member.
-        assert_eq!(forward_file_window_with(Some(false), [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Continue);
+        assert_eq!(forward_file_window_with(Some(false), true, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Continue);
     }
 
     #[test]
     fn unknown_admin_membership_stops_without_relaunching() {
-        assert_eq!(forward_file_window_with(None, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Failed);
+        assert_eq!(forward_file_window_with(None, true, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Failed);
     }
 
     #[test]
     fn elevated_process_stops_after_forwarding_arguments() {
         let args = [r"C:\測試 folder", "--new-window"];
-        assert_eq!(forward_file_window_with(Some(true), args.into_iter().map(String::from), |args| {
+        assert_eq!(forward_file_window_with(Some(true), true, args.into_iter().map(String::from), |args| {
             assert_eq!(args, [r"C:\測試 folder", "--new-window", FORWARDED]);
             true
         }), Forward::Launched);
@@ -323,11 +328,18 @@ mod forward_tests {
 
     #[test]
     fn failed_relaunch_is_not_permission_to_continue() {
-        assert_eq!(forward_file_window_with(Some(true), std::iter::empty(), |_| false), Forward::Failed);
+        assert_eq!(forward_file_window_with(Some(true), true, std::iter::empty(), |_| false), Forward::Failed);
     }
 
     #[test]
     fn still_admin_child_stops_without_relaunching_again() {
-        assert_eq!(forward_file_window_with(Some(true), [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Failed);
+        assert_eq!(forward_file_window_with(Some(true), true, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Failed);
+    }
+
+    #[test]
+    fn uac_off_opens_the_folder_in_the_elevated_process() {
+        // No non-elevated token to borrow (#3492/#3769): a forwarded child would be admin again and stop at the mark.
+        assert_eq!(forward_file_window_with(Some(true), false, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Continue);
+        assert_eq!(forward_file_window_with(Some(true), false, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Continue);
     }
 }
