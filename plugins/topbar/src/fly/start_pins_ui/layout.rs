@@ -12,6 +12,16 @@ fn sort_grouped(f: &mut [usize], bucket: impl Fn(usize) -> String) {
     f.sort_by_key(|&i| bucket(i));
 }
 
+/// Grouped sort key of a filtered entry. The open folder's apps keep their folder row's bucket so the stable sort
+/// leaves them right under it: row actions launch `filtered()` indices, so any other displayed order would open
+/// a different app (e.g. PotPlayer opening PowerPoint or pot).
+fn grouped_bucket(profile: start_index::Profile, app: Option<&AppEntry>, open: &str, folder_bucket: &str) -> String {
+    if !open.is_empty() && app.is_some_and(|a| a.group.as_deref() == Some(open)) {
+        return folder_bucket.to_string();
+    }
+    profile.letter_bucket(app.map_or("", |a| a.name.as_str()))
+}
+
 pub(super) fn start_vp_h() -> i32 {
     (start_vp_bottom() - list_y()).max(1)
 }
@@ -63,9 +73,11 @@ pub(in crate::fly) fn start_layout(w: i32) -> StartLayout {
     let profile = start_index::profile_for(start_index::system_locale());
     if query_empty && prefs.group_by_initial {
         let apps = lock_apps();
+        let open = lock_open_group();
+        let folder_bucket = profile.letter_bucket(open.as_str());
         let from = recent_count.min(f.len());
         // Group headers follow the displayed bucket. Regroup by that bucket (stable) so one letter stays one section.
-        sort_grouped(&mut f[from..], |i| profile.letter_bucket(apps.get(i).map_or("", |a| a.name.as_str())));
+        sort_grouped(&mut f[from..], |i| grouped_bucket(profile, apps.get(i), open.as_str(), &folder_bucket));
     }
     let horizontal_recent = crate::start_recent_layout() == crate::StartRecentLayout::Horizontal;
     let app_count = f.len();
@@ -406,6 +418,20 @@ mod rail_and_group_layout_tests {
         let mut ja_f: Vec<usize> = (0..ja_keys.len()).collect();
         sort_grouped(&mut ja_f, |i| start_index::profile_for("ja-JP").letter_bucket(ja_keys[i]));
         assert_eq!(ja_f, vec![0, 2, 1, 3], "Latin S entries stay in one S section and native Japanese 設 stays separate");
+    }
+
+    #[test]
+    fn expanded_folder_apps_keep_their_folder_row_while_grouping() {
+        let profile = start_index::profile_for("en-US");
+        let apps = [
+            AppEntry::new("Git".into(), wide("group:Git"), false),
+            AppEntry::new("Zed".into(), wide(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Git\Zed.lnk"), false),
+            AppEntry::new("Zulu".into(), wide(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Zulu.lnk"), false),
+        ];
+        let mut shown = vec![0, 1, 2];
+        sort_grouped(&mut shown, |i| grouped_bucket(profile, apps.get(i), "Git", "G"));
+        assert_eq!(shown, vec![0, 1, 2], "the folder's app stays right under its row instead of moving into Z");
+        assert_eq!(grouped_bucket(profile, Some(&apps[2]), "", "#"), "Z", "closed folders sort by their own name");
     }
 
     #[test]
