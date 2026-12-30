@@ -80,7 +80,9 @@ fn newest_of_each(mut found: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
 /// `p` is on another computer: asking Windows about it can wait for minutes when that one is offline.
 pub(crate) fn remote(p: &Path) -> bool {
     let root: PathBuf = p.components().take(2).collect();
-    p.to_string_lossy().starts_with(r"\\") || unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) } == 4 // DRIVE_REMOTE
+    let s = p.to_string_lossy();
+    // `//server/share` too: asking for its drive type is itself a wait on that server
+    matches!(s.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) || unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) } == 4 // DRIVE_REMOTE
 }
 
 /// The files that are still there, with their size. Folders are left out.
@@ -140,5 +142,13 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
         let got: Vec<_> = rows.iter().map(|r| (Path::new(&r.name).file_name().unwrap().to_str().unwrap(), r.time, r.size)).collect();
         assert_eq!(got, vec![("new.txt", 2, 0), ("old.txt", 1, 3)]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_share_is_remote_with_either_slash() {
+    for p in [r"\\server.invalid\share", "//server.invalid/share", r"\/server.invalid\share"] {
+        assert!(remote(Path::new(p)), "{p}");
     }
 }
