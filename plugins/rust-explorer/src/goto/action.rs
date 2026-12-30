@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use winrust_common::tf;
-use crate::{AfterTransfer, ST, desk, jobs, load, open_path, pins, start_fileop, tab_open, tab_select, w, warn, wm};
+use crate::{AfterTransfer, ST, desk, jobs, load, pins, start_fileop, tab_open, tab_select, w, warn, wm};
 use super::{GotoAction, GotoEntry, config::{GotoItem, ItemKind, append_bookmark, open_config_file}};
 
 /// Resolves forward slashes, `.`, and `..` segments via Win32 `GetFullPathNameW` (works on non-existent paths too).
@@ -54,39 +54,77 @@ fn not_found(h: HWND, target: &str) {
     warn(h, &msg);
 }
 
+/// Opens a network folder from Goto in a new tab (Ctrl): called on the window thread once the path was resolved.
+pub fn open_tab(h: HWND, path: PathBuf) {
+    tab_open(path);
+    let idx = ST.with_borrow(|st| st.tabs.len().saturating_sub(1));
+    tab_select(h, idx);
+}
+
+fn spawn_here(path: &Path) {
+    if let Ok(exe) = env::current_exe() { let _ = std::process::Command::new(exe).arg(path).spawn(); }
+}
+
+enum RemoteKind { Dir, File, Missing(std::io::Error) }
+
+/// Opens a path on another computer after asking its server off the window thread whether it is a folder or a file.
+/// Blocks on an offline server; call it on a worker.
+fn resolve_remote(h: HWND, item: &GotoItem, path: &Path, on_desk: bool, ctrl: bool, request: u32) {
+    let target = normalize_path(path);
+    let kind = if item.kind != ItemKind::Folder && (item.admin || !item.args.is_empty()) {
+        RemoteKind::File // a program/arguments entry is launched as before; do not probe a share it may not need
+    } else { match std::fs::metadata(&target) {
+        Ok(m) if m.is_dir() => RemoteKind::Dir,
+        Ok(_) => RemoteKind::File,
+        Err(e) if item.kind == ItemKind::Folder => RemoteKind::Missing(e),
+        Err(_) => RemoteKind::File, // a guessed file or app: let the launch report the failure
+    } };
+    match kind {
+        RemoteKind::Dir if on_desk => spawn_here(&target),
+        RemoteKind::Dir if ctrl => {
+            if wm::NETWORK_NAV.is_live(request) { let _ = wm::GOTO_TAB.post(h as isize, target); }
+        }
+        RemoteKind::Dir => { let _ = wm::NET.post(h as isize, (request, target, Ok(()))); }
+        RemoteKind::File => launch(h, item, &target),
+        RemoteKind::Missing(_) if on_desk => spawn_here(&target),
+        RemoteKind::Missing(_) if ctrl => {
+            if wm::NETWORK_NAV.is_live(request) { let _ = wm::GOTO_TAB.post(h as isize, target); }
+        }
+        RemoteKind::Missing(e) => {
+            if !wm::NETWORK_NAV.is_live(request) { return; }
+            // a UNC share asks for a login; a mapped/verbatim path reports the failed probe without waiting again
+            let result = if crate::is_unc_path(&target) { crate::connect_remote(h, &target) } else { Err(e) };
+            let _ = wm::NET.post(h as isize, (request, target, result));
+        }
+    }
+}
+
 fn open_item(h: HWND, item: &GotoItem) {
     let path = PathBuf::from(&item.target);
     let remote = crate::finding::remote(&path);
-    if item.kind == ItemKind::Folder {
-        if !remote && !path.is_dir() { return not_found(h, &item.target); }
-        if desk() {
-            if let Ok(exe) = env::current_exe() { let _ = std::process::Command::new(exe).arg(&path).spawn(); }
-        } else if unsafe { GetKeyState(VK_CONTROL as i32) } < 0 {
-            tab_open(path);
-            let idx = ST.with_borrow(|st| st.tabs.len().saturating_sub(1));
-            tab_select(h, idx);
-        } else if remote {
-            open_path(h, normalize_path(&path)); // connects on a worker, asking for a login when needed
-        } else {
-            load(h, path);
-        }
+    if item.kind == ItemKind::Folder && !remote {
+        if !path.is_dir() { return not_found(h, &item.target); }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        if desk() { spawn_here(&path); }
+        else if ctrl { open_tab(h, path); }
+        else { load(h, path); }
         return;
     }
-    // a file or a program: the launch, and any wait for an offline server, stays off the window thread
+    // a file or a program, or anything on another computer: ask/launch off the window thread
     let (hw, item) = (h as usize, item.clone()); // HWND is not Send
     let on_desk = desk();
-    // a `File` on a share may be a folder with a dot in its name: that click replaces a navigation still on its way
-    let may_navigate = remote && !on_desk && !item.admin && item.args.is_empty() && item.kind == ItemKind::File;
+    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    // a network folder, or a `File` guessed from its name, may navigate; remote apps leave an ongoing navigation/search alone
+    let may_navigate = remote && !on_desk && match item.kind {
+        ItemKind::Folder => true,
+        ItemKind::File => !item.admin && item.args.is_empty(),
+        ItemKind::App => false,
+    };
     let request = if may_navigate { wm::NETWORK_NAV.bump() } else { wm::NETWORK_NAV.current() };
     std::thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-        // a network folder with a dot in its name (`v1.2`) was taken for a file without asking: ask now
-        if remote && !item.admin && item.args.is_empty() && path.is_dir() {
-            if !on_desk { let _ = wm::NET.post(hw as isize, (request, path, Ok(()))); }
-            else if let Ok(exe) = env::current_exe() { let _ = std::process::Command::new(exe).arg(&path).spawn(); }
-        } else {
-            launch(hw as HWND, &item, &path);
-        }
+        if remote { resolve_remote(hw as HWND, &item, &path, on_desk, ctrl, request); }
+        else { launch(hw as HWND, &item, &path); }
         if com { unsafe { CoUninitialize() }; }
     });
 }

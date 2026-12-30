@@ -2,7 +2,7 @@
 mod action;
 mod config;
 
-pub use action::{execute, finish_transfer};
+pub use action::{execute, finish_transfer, open_tab};
 use action::{can_transfer_to, normalize_path};
 use config::{GotoConfig, GotoItem, GroupNode, ItemKind, build_tree, glyph_for, load_config};
 

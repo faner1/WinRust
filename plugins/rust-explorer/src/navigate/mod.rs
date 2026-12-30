@@ -109,6 +109,19 @@ pub(super) fn open_path(h: HWND, p: PathBuf) {
 
 pub(super) fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
 
+/// Connects to the share of a network path that was not reachable by a plain probe: asks for a login when needed
+/// and lists the shares of a bare server. Blocks while the server answers and the login box is open: call on a worker.
+pub(crate) fn connect_remote(h: HWND, p: &Path) -> std::io::Result<()> {
+    match (unc_server(p), unc_share(p)) {
+        (Some(server), _) => net_list_shares(h, &server),
+        (_, Some(share)) => net_connect(h, p, &share),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `p` is a UNC server or share path that `connect_remote` can ask for a login.
+pub(crate) fn is_unc_path(p: &Path) -> bool { unc_server(p).is_some() || unc_share(p).is_some() }
+
 pub(super) fn wstr(p: *const u16) -> String {
     let mut n = 0;
     while unsafe { *p.add(n) } != 0 { n += 1; }
