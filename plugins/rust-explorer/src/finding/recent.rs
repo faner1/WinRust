@@ -87,8 +87,7 @@ fn unc_prefix(p: &Path) -> Option<bool> {
         let unc = b.len() >= 8 && sep(b[3]) && b[4..7].eq_ignore_ascii_case(b"UNC") && sep(b[7]);
         return Some(unc);
     }
-    if b.get(2).copied() == Some(b'.') { return Some(false); }
-    Some(true)
+    Some(b.get(2).copied() != Some(b'.'))
 }
 
 /// `p` is on another computer: asking Windows about it can wait for minutes when that one is offline.
