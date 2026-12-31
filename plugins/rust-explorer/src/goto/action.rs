@@ -5,16 +5,16 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{ERROR_CANCELLED, HWND},
     Storage::FileSystem::GetFullPathNameW,
     UI::{
         Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL},
         Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
-        WindowsAndMessaging::SW_SHOWNORMAL,
+        WindowsAndMessaging::{IDRETRY, MB_DEFBUTTON2, MB_ICONWARNING, MB_RETRYCANCEL, MessageBoxW, SW_SHOWNORMAL},
     },
 };
 use winrust_common::tf;
-use crate::{AfterTransfer, ComGuard, ST, desk, jobs, load, pins, start_fileop, tab_open, tab_select, w, warn, wm};
+use crate::{AfterTransfer, ComGuard, ST, desk, go, jobs, load, not_opened_text, open_path, pins, start_fileop, tab_open, tab_select, w, warn, wm};
 use super::{GotoAction, GotoEntry, config::{GotoItem, ItemKind, append_bookmark, open_config_file}};
 
 /// Resolves forward slashes, `.`, and `..` segments via Win32 `GetFullPathNameW` (works on non-existent paths too).
@@ -54,10 +54,35 @@ fn not_found(h: HWND, target: &str) {
 }
 
 /// Opens a network folder from Goto in a new tab (Ctrl): called on the window thread once the path was resolved.
-pub fn open_tab(h: HWND, path: PathBuf) {
+fn open_tab(h: HWND, path: PathBuf) {
     tab_open(path);
     let idx = ST.with_borrow(|st| st.tabs.len().saturating_sub(1));
     tab_select(h, idx);
+}
+
+/// Applies a Goto network result on the window thread once both the Goto click and its navigation are still current.
+pub fn finish_open(h: HWND, (request, goto_request, path, result): (u32, u32, PathBuf, std::io::Result<()>)) {
+    if !wm::NETWORK_NAV.is_live(request) || !wm::GOTO_RESOLVE.is_live(goto_request) { return; }
+    match result {
+        Ok(()) => {
+            wm::NETWORK_NAV.bump(); // the folder takes over from a loading folder or search
+            go(h, path);
+        }
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => (),
+        Err(e) => {
+            let msg = not_opened_text(&path, &e.to_string());
+            if unsafe { MessageBoxW(h, w(&msg).as_ptr(), w("WinRust Explorer").as_ptr(), MB_RETRYCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) } == IDRETRY
+                && wm::NETWORK_NAV.is_live(request) && wm::GOTO_RESOLVE.is_live(goto_request)
+            {
+                open_path(h, path);
+            }
+        }
+    }
+}
+
+/// Opens a Goto network folder in a new tab when its Ctrl-click result is still current.
+pub fn finish_tab(h: HWND, (request, goto_request, path): (u32, u32, PathBuf)) {
+    if wm::NETWORK_NAV.is_live(request) && wm::GOTO_RESOLVE.is_live(goto_request) { open_tab(h, path); }
 }
 
 fn spawn_here(path: &Path) {
@@ -80,50 +105,43 @@ fn remote_kind(item: &GotoItem, is_dir: impl FnOnce() -> std::io::Result<bool>) 
 
 /// Opens a path on another computer after asking its server off the window thread whether it is a folder or a file.
 /// Blocks on an offline server; call it on a worker.
-fn resolve_remote(h: HWND, item: &GotoItem, path: &Path, on_desk: bool, ctrl: bool, request: u32) {
+fn resolve_remote(h: HWND, item: &GotoItem, path: &Path, on_desk: bool, ctrl: bool, request: u32, goto_request: u32) {
     let target = normalize_path(path);
-    match remote_kind(item, || std::fs::metadata(&target).map(|m| m.is_dir())) {
-        RemoteKind::Dir if on_desk => spawn_here(&target),
-        RemoteKind::Dir if ctrl => {
-            if wm::NETWORK_NAV.is_live(request) { let _ = wm::GOTO_TAB.post(h as isize, target); }
-        }
-        RemoteKind::Dir => { let _ = wm::NET.post(h as isize, (request, target, Ok(()))); }
-        RemoteKind::File => launch(h, item, &target),
-        RemoteKind::Missing(_) if on_desk => spawn_here(&target),
-        RemoteKind::Missing(e) => {
-            if !wm::NETWORK_NAV.is_live(request) { return; }
-            // a UNC share asks for a login; a mapped/verbatim path reports the failed probe without waiting again
-            let result = if crate::is_unc_path(&target) { crate::connect_remote(h, &target) } else { Err(e) };
-            if ctrl && result.is_ok() && wm::NETWORK_NAV.is_live(request) { let _ = wm::GOTO_TAB.post(h as isize, target); }
-            else { let _ = wm::NET.post(h as isize, (request, target, result)); }
-        }
-    }
+    if !wm::GOTO_RESOLVE.is_live(goto_request) { return; }
+    let kind = remote_kind(item, || std::fs::metadata(&target).map(|m| m.is_dir()));
+    if !wm::GOTO_RESOLVE.is_live(goto_request) { return; } // a newer Goto click supersedes this resolution
+    let result = match kind {
+        RemoteKind::File => return launch(h, item, &target),
+        _ if on_desk => return spawn_here(&target),
+        RemoteKind::Dir => Ok(()),
+        RemoteKind::Missing(_) if !wm::NETWORK_NAV.is_live(request) => return, // no login box for an abandoned click
+        // a UNC share asks for a login; a mapped/verbatim path reports the failed probe without waiting again
+        RemoteKind::Missing(_) if crate::is_unc_path(&target) => crate::connect_remote(h, &target),
+        RemoteKind::Missing(e) => Err(e),
+    };
+    if ctrl && result.is_ok() { let _ = wm::GOTO_TAB.post(h as isize, (request, goto_request, target)); }
+    else { let _ = wm::GOTO_NET.post(h as isize, (request, goto_request, target, result)); }
 }
 
 fn open_item(h: HWND, item: &GotoItem) {
     let path = PathBuf::from(&item.target);
     let remote = crate::finding::remote(&path);
+    let goto_request = wm::GOTO_RESOLVE.bump();
+    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+    let on_desk = desk();
     if item.kind == ItemKind::Folder && !remote {
         if !path.is_dir() { return not_found(h, &item.target); }
-        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-        if desk() { spawn_here(&path); }
+        if on_desk { spawn_here(&path); }
         else if ctrl { open_tab(h, path); }
         else { load(h, path); }
         return;
     }
     // a file or a program, or anything on another computer: ask/launch off the window thread
     let (hw, item) = (h as usize, item.clone()); // HWND is not Send
-    let on_desk = desk();
-    let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
-    // a network folder, or a `File` guessed from its name, may navigate; remote apps leave an ongoing navigation/search alone
-    let may_navigate = remote && !on_desk && match item.kind {
-        ItemKind::Folder => true,
-        ItemKind::File => !item.admin && item.args.is_empty(),
-        ItemKind::App => false,
-    };
-    let request = if may_navigate { wm::NETWORK_NAV.bump() } else { wm::NETWORK_NAV.current() };
+    // only a click on a folder replaces what is on its way: opening a file must not drop a running search
+    let request = if item.kind == ItemKind::Folder && !on_desk { wm::NETWORK_NAV.bump() } else { wm::NETWORK_NAV.current() };
     std::thread::spawn(move || {
-        if remote { resolve_remote(hw as HWND, &item, &path, on_desk, ctrl, request); }
+        if remote { resolve_remote(hw as HWND, &item, &path, on_desk, ctrl, request, goto_request); }
         else { launch(hw as HWND, &item, &path); }
     });
 }

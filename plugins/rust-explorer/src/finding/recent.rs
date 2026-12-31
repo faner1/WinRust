@@ -77,12 +77,25 @@ fn newest_of_each(mut found: Vec<(PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
     found
 }
 
+/// `Some(true)` for a UNC path (including `\\?\UNC\`), `Some(false)` for a Win32 device/extended path that must not be
+/// passed to `GetDriveTypeW`, or `None` for anything else.
+fn unc_prefix(p: &Path) -> Option<bool> {
+    let b = p.as_os_str().as_encoded_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() < 2 || !sep(b[0]) || !sep(b[1]) { return None; }
+    if b.get(2).copied() == Some(b'?') {
+        let unc = b.len() >= 8 && sep(b[3]) && b[4..7].eq_ignore_ascii_case(b"UNC") && sep(b[7]);
+        return Some(unc);
+    }
+    if b.get(2).copied() == Some(b'.') { return Some(false); }
+    Some(true)
+}
+
 /// `p` is on another computer: asking Windows about it can wait for minutes when that one is offline.
 pub(crate) fn remote(p: &Path) -> bool {
+    if let Some(remote) = unc_prefix(p) { return remote; }
     let root: PathBuf = p.components().take(2).collect();
-    let s = p.to_string_lossy();
-    // `//server/share` too: asking for its drive type is itself a wait on that server
-    matches!(s.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) || unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) } == 4 // DRIVE_REMOTE
+    (unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) }) == 4 // DRIVE_REMOTE
 }
 
 /// The files that are still there, with their size. Folders are left out.
@@ -149,6 +162,17 @@ mod tests {
 #[test]
 fn a_share_is_remote_with_either_slash() {
     for p in [r"\\server.invalid\share", "//server.invalid/share", r"\/server.invalid\share"] {
+        assert!(remote(Path::new(p)), "{p}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn extended_and_device_paths_are_not_remote_but_extended_unc_is() {
+    for p in [r"\\?\C:\Windows", r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\Folder", r"\\.\PhysicalDrive0"] {
+        assert!(!remote(Path::new(p)), "{p}");
+    }
+    for p in [r"\\?\UNC\server\share", "//?/unc/server/share", r"\\?\unc/server\share"] {
         assert!(remote(Path::new(p)), "{p}");
     }
 }
